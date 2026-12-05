@@ -1577,7 +1577,8 @@ loop:
 				NoticeConnectedServerHash(
 					ServerPreferenceHash(key, connectedTunnel.dialParams.ServerEntry.Tag),
 					connectedTunnel.dialParams.ServerEntry.Region,
-					connectedTunnel.dialParams.TunnelProtocol)
+					connectedTunnel.dialParams.TunnelProtocol,
+					serverEntrySupportedProtocols(connectedTunnel.dialParams.ServerEntry))
 			}
 
 			NoticeConnectedServerRegion(connectedTunnel.dialParams.ServerEntry.Region)

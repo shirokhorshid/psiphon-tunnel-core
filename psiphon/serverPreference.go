@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"hash"
 
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 )
 
 // serverPreferenceHashAlphabet is the Crockford base32 alphabet.
@@ -220,6 +222,22 @@ func foundServerPreferenceHashes(
 		}
 		seen[code] = struct{}{}
 		result = append(result, code)
+	}
+	return result
+}
+
+// serverEntrySupportedProtocols lists the tunnel protocols the server entry
+// has capabilities for, ignoring any protocol limits, so the app can tell
+// which servers its own protocol settings rule out. The result is never nil.
+func serverEntrySupportedProtocols(serverEntry *protocol.ServerEntry) []string {
+	result := []string{}
+	for _, tunnelProtocol := range protocol.SupportedTunnelProtocols {
+		if common.Contains(protocol.DisabledTunnelProtocols, tunnelProtocol) {
+			continue
+		}
+		if serverEntry.SupportsProtocol(tunnelProtocol) {
+			result = append(result, tunnelProtocol)
+		}
 	}
 	return result
 }

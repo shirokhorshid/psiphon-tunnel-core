@@ -376,15 +376,31 @@ func TestServerPreferenceNotices(t *testing.T) {
 	defer ResetNoticeWriter()
 	SetEmitDiagnosticNotices(true, false)
 
-	NoticeConnectedServerHash("K7MQ2X", "DE", "OSSH")
+	NoticeConnectedServerHash("K7MQ2X", "DE", "OSSH", []string{"OSSH", "TLS-OSSH"})
 	NoticeServerPreferenceStatus(nil, nil)
 
 	data := noticeBuffer.noticeData(t, "ConnectedServerHash")
-	if len(data) != 1 || data[0] != `{"hash":"K7MQ2X","protocol":"OSSH","region":"DE"}` {
+	if len(data) != 1 || data[0] != `{"hash":"K7MQ2X","protocol":"OSSH","region":"DE","supportedProtocols":["OSSH","TLS-OSSH"]}` {
 		t.Fatalf("unexpected ConnectedServerHash: %v", data)
 	}
 	data = noticeBuffer.noticeData(t, "ServerPreferenceStatus")
 	if len(data) != 1 || data[0] != `{"avoidedFound":[],"preferredFound":[]}` {
 		t.Fatalf("unexpected ServerPreferenceStatus: %v", data)
+	}
+}
+
+func TestServerEntrySupportedProtocols(t *testing.T) {
+
+	serverEntry := &protocol.ServerEntry{
+		Capabilities: []string{"OSSH", "SSH", "handshake"},
+	}
+	got := serverEntrySupportedProtocols(serverEntry)
+	if len(got) != 2 || got[0] != "SSH" || got[1] != "OSSH" {
+		t.Fatalf("unexpected supported protocols: %v", got)
+	}
+
+	got = serverEntrySupportedProtocols(&protocol.ServerEntry{})
+	if got == nil || len(got) != 0 {
+		t.Fatalf("expected an empty, non-nil list: %v", got)
 	}
 }

@@ -819,14 +819,18 @@ func NoticeActiveTunnel(diagnosticID, protocol string) {
 
 // NoticeConnectedServerHash reports the server preference code (see
 // ServerPreferenceHash) of the server used for an active tunnel, along with
-// the server region and tunnel protocol. No server IP, tag or diagnostic ID
-// is included.
-func NoticeConnectedServerHash(hash, region, protocol string) {
+// the server region, the tunnel protocol and the tunnel protocols the server
+// supports. No server IP, tag or diagnostic ID is included.
+func NoticeConnectedServerHash(hash, region, protocol string, supportedProtocols []string) {
+	if supportedProtocols == nil {
+		supportedProtocols = []string{}
+	}
 	singletonNoticeLogger.outputNotice(
 		"ConnectedServerHash", noticeIsDiagnostic,
 		"hash", hash,
 		"region", region,
-		"protocol", protocol)
+		"protocol", protocol,
+		"supportedProtocols", supportedProtocols)
 }
 
 // NoticeServerPreferenceStatus reports which of the configured
