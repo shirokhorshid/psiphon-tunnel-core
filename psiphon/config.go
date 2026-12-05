@@ -160,6 +160,31 @@ type Config struct {
 	// in any country is selected.
 	EgressRegion string `json:",omitempty"`
 
+	// ServerPreferenceHashSalt is a standard base64 encoded HMAC key (32
+	// random bytes recommended) used to derive short, per-install server
+	// codes from server entry tags; see ServerPreferenceHash. When empty,
+	// PreferredServerEntryHashes and AvoidedServerEntryHashes are ignored
+	// and no ConnectedServerHash or ServerPreferenceStatus notices are
+	// emitted.
+	//
+	// These server preference fields are intentionally not part of the
+	// server entry filter value (changing pins or avoids does not break
+	// server affinity) nor of the dial parameters hash (they don't affect
+	// dial parameters, so replay is not invalidated).
+	ServerPreferenceHashSalt string `json:",omitempty"`
+
+	// PreferredServerEntryHashes is an ordered list of 6-character server
+	// codes (see ServerPreferenceHash). In the initial establishment round,
+	// matching server entries are tried first, in list order, ahead of any
+	// server affinity candidate. Requires ServerPreferenceHashSalt.
+	PreferredServerEntryHashes []string `json:",omitempty"`
+
+	// AvoidedServerEntryHashes is a list of 6-character server codes (see
+	// ServerPreferenceHash). In every establishment round, matching server
+	// entries are tried last. When a code appears in both lists, avoided
+	// takes precedence. Requires ServerPreferenceHashSalt.
+	AvoidedServerEntryHashes []string `json:",omitempty"`
+
 	// SplitTunnelOwnRegion enables split tunnel mode for the client's own
 	// country. When enabled, TCP port forward destinations that resolve to
 	// the same GeoIP country as the client are connected to directly,
@@ -1456,6 +1481,10 @@ type Config struct {
 
 	dialParametersHash []byte
 
+	// serverPreferenceHashKey is the decoded ServerPreferenceHashSalt; nil
+	// when the server preference feature is off.
+	serverPreferenceHashKey []byte
+
 	dynamicConfigMutex sync.Mutex
 	sponsorID          string
 	authorizations     []string
@@ -1810,6 +1839,14 @@ func (config *Config) Commit(migrateFromLegacyFields bool) error {
 		!protocol.PsiphonAPIEncodingIsValid(config.TargetAPIEncoding) {
 
 		return errors.TraceNew("invalid TargetAPIEncoding")
+	}
+
+	if config.ServerPreferenceHashSalt != "" {
+		key, err := base64.StdEncoding.DecodeString(config.ServerPreferenceHashSalt)
+		if err != nil || len(key) == 0 {
+			return errors.TraceNew("invalid ServerPreferenceHashSalt")
+		}
+		config.serverPreferenceHashKey = key
 	}
 
 	if !config.DisableRemoteServerListFetcher {

@@ -681,6 +681,18 @@ type ServerEntryIterator struct {
 	targetServerEntry            *protocol.ServerEntry
 	updateMoveToFrontMetrics     bool
 
+	// serverPreferences, when not nil, applies the configured server pins
+	// (PreferredServerEntryHashes) and avoids (AvoidedServerEntryHashes).
+	// It is set only for the regular iterator created by
+	// NewServerEntryIterator; the tactics, prune and TargetServerEntry
+	// iterators are unaffected. The remaining fields record the outcome of
+	// the initial round, for NewServerEntryIterator.
+	serverPreferences    *serverPreferenceLists
+	pinnedPlacedCount    int
+	affinityExcluded     bool
+	preferredHashesFound []string
+	avoidedHashesFound   []string
+
 	deferredServerEntryMutex sync.Mutex
 	epoch                    uint64
 	deferredServerEntryIDs   []string
@@ -719,11 +731,28 @@ func NewServerEntryIterator(
 		config:                   config,
 		applyServerAffinity:      applyServerAffinity,
 		updateMoveToFrontMetrics: true,
+		serverPreferences:        newServerPreferenceLists(config),
 	}
 
 	err = iterator.reset(ctx, true)
 	if err != nil {
 		return false, nil, errors.Trace(err)
+	}
+
+	if config.serverPreferenceHashKey != nil {
+		NoticeServerPreferenceStatus(
+			iterator.preferredHashesFound, iterator.avoidedHashesFound)
+	}
+
+	// When pinned server entries were placed at the front, the first
+	// candidate is a pinned server, not the affinity server. Pinned servers
+	// get no affinity head start; they're dialed in parallel with the other
+	// workers as usual.
+	//
+	// Likewise, when the affinity server is avoided, the affinity slot is
+	// left empty and the first candidate is an arbitrary server.
+	if iterator.pinnedPlacedCount > 0 || iterator.affinityExcluded {
+		applyServerAffinity = false
 	}
 
 	return applyServerAffinity, iterator, nil
@@ -912,6 +941,9 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 	movedToFront := 0
 	// -1 indicates that the move-to-front dial parameters scan was skipped.
 	dialParametersCount := -1
+	pinnedCount := 0
+	avoidedCount := 0
+	affinityExcluded := false
 
 	err := datastoreView(func(tx *datastoreTx) error {
 
@@ -928,10 +960,30 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 		// however, the replay logic here doesn't check the replay TTL and
 		// even potential replay servers might be pruned.
 
+		// Server preferences: in the first round only, pinned server entries
+		// are placed at the very front, in pin order, ahead of the affinity
+		// slot. In every round, avoided server entries are excluded from the
+		// affinity slot, the move-to-front and the shuffle, and are appended
+		// at the very end. excludedLookup contains the IDs of all pinned
+		// (first round) and avoided server entries.
+
+		pinnedServerEntryIDs, avoidedServerEntryIDs, excludedLookup, err :=
+			iterator.resolveServerPreferences(ctx, tx, isInitialRound)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		pinnedCount = len(pinnedServerEntryIDs)
+		avoidedCount = len(avoidedServerEntryIDs)
+
+		if pinnedCount > 0 {
+			serverEntryIDs = append(serverEntryIDs, pinnedServerEntryIDs...)
+			shuffleHead += pinnedCount
+		}
+
 		var affinityServerEntryID []byte
 
 		// In the first round only, move any server affinity candiate to the
-		// very first position.
+		// very first position (after any pinned server entries).
 
 		if !iterator.isPruneServerEntryIterator &&
 			isInitialRound &&
@@ -939,9 +991,18 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 
 			affinityServerEntryID = bucket.get(datastoreAffinityServerEntryIDKey)
 			if affinityServerEntryID != nil {
-				serverEntryIDs = append(
-					serverEntryIDs, append([]byte(nil), affinityServerEntryID...))
-				shuffleHead = 1
+				if _, ok := excludedLookup[string(affinityServerEntryID)]; ok {
+					// Already placed as a pinned entry, or avoided and to be
+					// placed at the end. The affinity slot stays empty, so
+					// the first candidate must not get the affinity grace
+					// period.
+					affinityServerEntryID = nil
+					affinityExcluded = true
+				} else {
+					serverEntryIDs = append(
+						serverEntryIDs, append([]byte(nil), affinityServerEntryID...))
+					shuffleHead += 1
+				}
 			}
 		}
 
@@ -1032,6 +1093,12 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 					continue
 				}
 
+				if excludedLookup != nil {
+					if _, ok := excludedLookup[string(serverEntryID)]; ok {
+						continue
+					}
+				}
+
 				moveToFrontServerEntryIDs = append(
 					moveToFrontServerEntryIDs, append([]byte(nil), serverEntryID...))
 			}
@@ -1070,6 +1137,11 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 
 		movedToFrontRemaining := movedToFront
 
+		// Each excluded ID is in the server entry keys bucket (checked in
+		// resolveServerPreferences), so the lookup can be dropped once all
+		// have been hit.
+		excludedRemaining := len(excludedLookup)
+
 		// Iterate over the key-only datastoreServerEntryKeysBucket bucket.
 		// This avoids paging in all the large server entry values as would
 		// happen if iterating over datastoreServerEntriesBucket, on underlying
@@ -1085,6 +1157,15 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 			if affinityServerEntryID != nil &&
 				bytes.Equal(affinityServerEntryID, key) {
 				continue
+			}
+			if excludedLookup != nil {
+				if _, ok := excludedLookup[string(key)]; ok {
+					excludedRemaining -= 1
+					if excludedRemaining == 0 {
+						excludedLookup = nil
+					}
+					continue
+				}
 			}
 			if movedToFrontLookup != nil {
 				// Avoid []byte-to-string allocations when there is no lookup,
@@ -1110,6 +1191,17 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 			serverEntryIDs[i], serverEntryIDs[j] = serverEntryIDs[j], serverEntryIDs[i]
 		}
 
+		// Append avoided server entries at the very end, in random order.
+
+		if avoidedCount > 0 {
+			for i := avoidedCount - 1; i > 0; i-- {
+				j := prng.Intn(i + 1)
+				avoidedServerEntryIDs[i], avoidedServerEntryIDs[j] =
+					avoidedServerEntryIDs[j], avoidedServerEntryIDs[i]
+			}
+			serverEntryIDs = append(serverEntryIDs, avoidedServerEntryIDs...)
+		}
+
 		entriesDuration = time.Since(entriesStartTime)
 
 		// Provide the GetLastServerEntryCount implementation. This snapshot
@@ -1127,6 +1219,10 @@ func (iterator *ServerEntryIterator) reset(ctx context.Context, isInitialRound b
 
 	iterator.serverEntryIDs = serverEntryIDs
 	iterator.serverEntryIndex = 0
+	if isInitialRound {
+		iterator.pinnedPlacedCount = pinnedCount
+		iterator.affinityExcluded = affinityExcluded
+	}
 
 	NoticeInfo(
 		"ServerEntryIterator.reset: entries %d, dial params %d, moved-to-front %d; durations: move-to-front %s, entries %s, total %s",
